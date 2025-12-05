@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Accessibility ML Prototype (Web)</title>
+    <style>
+        /* High-Contrast Dark Theme for Accessibility */
+        body {
+            background-color: #121212;
+            color: #FFFFFF;
+            font-family: Arial, sans-serif;
+            margin: 0;
+            padding: 20px;
+            text-align: center;
+        }
+        h1, h2 {
+            color: #BB86FC; /* Primary Accent */
+        }
+        .menu-button, .exit-button {
+            width: 80%;
+            padding: 15px;
+            margin: 10px 0;
+            font-size: 1.2em;
+            cursor: pointer;
+            border: none;
+            border-radius: 8px;
+            font-weight: bold;
+        }
+        .menu-button-blind { background-color: #CF6679; color: #FFFFFF; }
+        .exit-button { background-color: #585858; color: #FFFFFF; }
+        
+        /* Blind Mode Layout */
+        #blind-mode-screen {
+            display: none;
+            text-align: left;
+        }
+        #camera-container {
+            position: relative;
+            width: 320px; 
+            height: 240px; 
+            margin: 0 auto 10px;
+            border: 2px solid #FFFFFF;
+        }
+        #camera-container video, #camera-container canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+        #status-display {
+            padding: 10px;
+            margin-top: 10px;
+            font-size: 1.5em;
+            font-weight: bold;
+            text-align: center;
+            clear: both;
+        }
+        .danger {
+            background-color: #310000;
+            color: #FF0000;
+        }
+        #loading-message {
+            color: #FFC107;
+            font-size: 1.2em;
+        }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.12.0/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.1/dist/coco-ssd.min.js"></script>
+</head>
+<body>
+
+    <div id="main-menu-screen">
+        <h1>Select Your Assistance Mode</h1>
+        <p style="font-size: 0.9em; color: #AAAAAA;">
+            ML model takes a few seconds to load when BLIND mode is selected.
+        </p>
+
+        <button class="menu-button menu-button-blind" onclick="selectDisability('blind')">
+            👁️ BLIND (Camera Proximity)
+        </button>
+        <button class="menu-button menu-button-dev" onclick="selectDisability('deaf')">
+            👂 DEAF (Under Development)
+        </button>
+        <button class="menu-button menu-button-dev" onclick="selectDisability('dual')">
+            🤝 DUAL (Under Development)
+        </button>
+    </div>
+
+    <div id="dev-screen" style="display: none;">
+        <h1>🚧 Under Development 🚧</h1>
+        <p style="font-size: 1.5em;">Coming Soon</p>
+        <button class="exit-button" onclick="showMenu()">
+            ⬅️ Back to Main Menu
+        </button>
+    </div>
+
+    <div id="blind-mode-screen">
+        <h2>Blind Mode: Camera Proximity Alarm</h2>
+        <div id="camera-container">
+            <video id="webcam" autoplay muted playsinline></video>
+            <canvas id="detection-canvas"></canvas>
+            <div id="loading-message">Loading AI Model...</div>
+        </div>
+        
+        <p style="font-size: 0.9em; color: #AAAAAA;">
+            Warning triggers when detected objects are within 3 feet (estimated by size).
+        </p>
+
+        <div id="status-display">STATUS: Initializing...</div>
+
+        <button class="exit-button" style="width: 100%;" onclick="exitBlindMode()">
+            ❌ Exit Blind Mode
+        </button>
+    </div>
+
+    <script>
+        // --- Global Variables and Settings ---
+        let isAlarmActive = false;
+        let speechSynth = window.speechSynthesis;
+        let currentUtterance = null;
+        let model = null;
+        let stream = null;
+        let animationFrameId = null;
+        let lastDistance = 10.0;
+
+        const DANGER_DISTANCE_FT = 3.0;
+        // Bounding box size that triggers the 3ft proximity alarm (arbitrary pixel value, requires calibration)
+        const PIXEL_AREA_THRESHOLD = 50000; 
+
+        const video = document.getElementById('webcam');
+        const canvas = document.getElementById('detection-canvas');
+        const statusDiv = document.getElementById('status-display');
+        const loadingDiv = document.getElementById('loading-message');
+        
+        // --- UI & Screen Management (Unchanged) ---
+
+        function showScreen(id) {
+            document.getElementById('main-menu-screen').style.display = 'none';
+            document.getElementById('dev-screen').style.display = 'none';
+            document.getElementById('blind-mode-screen').style.display = 'none';
+            document.getElementById(id).style.display = 'block';
+        }
+
+        function showMenu() {
+            showScreen('main-menu-screen');
+        }
+
+        function selectDisability(type) {
+            if (type === 'blind') {
+                showScreen('blind-mode-screen');
+                // Start everything in the main initialization function
+                initBlindMode(); 
+            } else {
+                showScreen('dev-screen');
+            }
+        }
+
+        function exitBlindMode() {
+            isAlarmActive = false;
+            cancelAnimationFrame(animationFrameId);
+            stopSpeaking();
+            stopVibration();
+            stopCameraFeed();
+            model = null; // Clear model from memory
+            showMenu();
+        }
+
+        // --- Camera Control ---
+
+        function stopCameraFeed() {
+             if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+                stream = null;
+             }
+        }
+
+        async function setupCamera() {
+            const constraints = { video: { facingMode: 'environment' } }; // Use rear camera on mobile
+            stream = await navigator.mediaDevices.getUserMedia(constraints);
+            video.srcObject = stream;
+            return new Promise((resolve) => {
+                video.onloadeddata = () => {
+                    resolve(video);
+                };
+            });
+        }
+
+        // --- Core Logic: Distance Estimation ---
+
+        function estimateDistance(boxArea) {
+            // Formula: Distance = Constant / sqrt(Pixel Area)
+            // A higher PIXEL_AREA_THRESHOLD (50000) is set to roughly equal 3ft.
+            const CALIBRATION_CONSTANT = 120000; 
+            
+            if (boxArea < 1000) return 10.0; // Assume far away
+            
+            let estimatedDistance = CALIBRATION_CONSTANT / Math.sqrt(boxArea);
+            
+            // Clamp the distance to a maximum of 10ft
+            return Math.min(10.0, estimatedDistance); 
+        }
+
+        // --- VIBRATION LOGIC (Haptic Feedback) ---
+
+        function startVibration() {
+            if (navigator.vibrate && isAlarmActive) {
+                // Vibrate for 100ms, pause for 50ms, loop.
+                navigator.vibrate([100, 50, 100, 50]); 
+                
+                // Re-trigger the vibration loop to simulate continuous effect
+                setTimeout(() => {
+                    if (isAlarmActive) startVibration();
+                }, 400); 
+            }
+        }
+
+        function stopVibration() {
+            if (navigator.vibrate) {
+                navigator.vibrate(0);
+            }
+        }
+
+        // --- TEXT-TO-SPEECH (TTS) LOGIC ---
+
+        function stopSpeaking() {
+            if (speechSynth.speaking) {
+                speechSynth.cancel();
+            }
+        }
+
+        function speakDangerLoop() {
+            if (!isAlarmActive) {
+                return; // Exit the loop when safe
+            }
+
+            // Get the last known distance from the detection loop
+            let currentDistance = lastDistance.toFixed(1);
+            
+            const text = `DANGER OBJECT ${currentDistance} FEET.`;
+            currentUtterance = new SpeechSynthesisUtterance(text);
+            
+            currentUtterance.onend = function() {
+                // Recursive loop: Immediately call again when speech ends
+                speakDangerLoop(); 
+            };
+
+            currentUtterance.onerror = function(event) {
+                console.error('Speech synthesis error, retrying:', event.error);
+                // If it fails, try again after a pause
+                if (isAlarmActive) setTimeout(speakDangerLoop, 500); 
+            };
+            
+            speechSynth.speak(currentUtterance);
+        }
+
+        // --- Main Detection Loop (ML) ---
+
+        async function detectFrame() {
+            if (!model || !isAlarmActive) return;
+
+            // 1. Run detection
+            const predictions = await model.detect(video, 10, 0.4); // Max 10 objects, confidence 40%
+
+            let closestObject = null;
+            let maxArea = 0;
+
+            // 2. Find the largest (and thus closest) detected object
+            for (let n = 0; n < predictions.length; n++) {
+                // x, y, width, height
+                const bbox = predictions[n].bbox; 
+                const area = bbox[2] * bbox[3]; // width * height
+                
+                // Only consider large objects (ignore tiny noise)
+                if (area > maxArea && area > 5000) { 
+                    maxArea = area;
+                    closestObject = predictions[n];
+                }
+            }
+            
+            // 3. Update Status and Alarm Logic
+            const wasAlarmActive = isAlarmActive;
+            
+            if (closestObject && maxArea > PIXEL_AREA_THRESHOLD) {
+                // Object is detected and its size suggests it's CLOSE (within 3ft)
+                
+                lastDistance = estimateDistance(maxArea);
+                isAlarmActive = true; 
+
+                // Start the alarm feedback if it wasn't already running
+                if (!wasAlarmActive) {
+                    stopSpeaking(); // Cancel any lingering 'safe' speech
+                    speakDangerLoop();
+                    startVibration();
+                }
+
+                statusDiv.textContent = `!!! DANGER: OBJECT at ${lastDistance.toFixed(1)} FT !!!`;
+                statusDiv.className = 'danger';
+
+            } else {
+                // Object is far or not detected (SAFE)
+
+                isAlarmActive = false;
+
+                if (wasAlarmActive) {
+                    // Only speak 'safe' once after alarm stops
+                    stopSpeaking(); 
+                    stopVibration();
+                    speechSynth.speak(new SpeechSynthesisUtterance("Path clear."));
+                }
+                
+                statusDiv.textContent = "STATUS: Path Clear (Object > 3ft)";
+                statusDiv.className = '';
+                lastDistance = 10.0;
+            }
+
+            // 4. Request the next frame for continuous detection
+            animationFrameId = requestAnimationFrame(detectFrame);
+        }
+
+        // --- Initialization ---
+
+        async function initBlindMode() {
+            loadingDiv.style.display = 'block';
+            statusDiv.textContent = "STATUS: Loading Camera...";
+
+            // 1. Setup Camera and wait for it to load
+            await setupCamera();
+            video.style.display = 'block';
+            
+            statusDiv.textContent = "STATUS: Loading AI Model (COCO-SSD)...";
+            
+            // 2. Load the ML Model
+            model = await cocoSsd.load();
+            
+            loadingDiv.style.display = 'none';
+            statusDiv.textContent = "STATUS: Ready. Searching for objects...";
+
+            // 3. Start the continuous detection and alarm loop
+            isAlarmActive = true;
+            detectFrame(); 
+        }
+
+        // Initialize the screen on load
+        window.onload = function() {
+            showMenu();
+        };
+
+    </script>
+
+</body>
+</html>
